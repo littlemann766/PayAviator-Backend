@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { loadConfig, ConfigError } from './src/config.js';
 import { log } from './src/log.js';
 import { createTokenVerifier } from './src/auth.js';
+import { withAccountStatusCheck } from './src/accountStatus.js';
 import { createPlaidClient } from './src/plaid.js';
 import { instrumentPlaid } from './src/plaidLog.js';
 import { createWebhookVerifier } from './src/webhookVerify.js';
@@ -53,7 +54,10 @@ if (!store) {
   storageKind = config.db ? 'memory-fallback' : 'memory';
 }
 
-const tokenVerifier = createTokenVerifier(config.auth);
+const tokenVerifier = config.auth?.mode === 'firebase' && config.auth.accountCheckApiKey
+  ? withAccountStatusCheck(createTokenVerifier(config.auth), { apiKey: config.auth.accountCheckApiKey, log })
+  : createTokenVerifier(config.auth);
+if (config.auth?.mode === 'firebase' && !config.auth.accountCheckApiKey) log.warn('FIREBASE_WEB_API_KEY not set: deleted/disabled accounts keep API access until their ID token expires (max 1h)');
 const webhookVerifier = createWebhookVerifier({
   fetchKey: async kid => (await plaid.call('webhookVerificationKeyGet', { key_id: kid })).key,
 });

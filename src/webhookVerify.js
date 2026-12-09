@@ -12,15 +12,22 @@ export class WebhookVerificationError extends Error {}
  *
  * fetchKey(kid) -> JWK object as returned in `key` by /webhook_verification_key/get.
  */
-export function createWebhookVerifier({ fetchKey, maxAgeSeconds = 300, now = () => Date.now() }) {
+export function createWebhookVerifier({ fetchKey, maxAgeSeconds = 300, now = () => Date.now(), maxKeyFetchesPerMinute = 20 }) {
   const cache = new Map();
+  const misses = new Map(); // kid -> retry-after ms: forged kids must not turn into a stream of Plaid API calls
+  let fetchWindow = 0, fetchCount = 0;
 
   async function getKey(kid) {
     const cached = cache.get(kid);
     if (cached && !cached.jwk.expired_at) return cached.key;
+    if (typeof kid !== 'string' || kid.length > 128) throw new WebhookVerificationError('bad_kid');
+    if ((misses.get(kid) || 0) > now()) throw new WebhookVerificationError('key_fetch_failed');
+    if (now() - fetchWindow > 60000) { fetchWindow = now(); fetchCount = 0; }
+    if (++fetchCount > maxKeyFetchesPerMinute) throw new WebhookVerificationError('key_fetch_throttled');
+    const miss = () => { if (misses.size > 1000) misses.clear(); misses.set(kid, now() + 60000); };
     let jwk;
-    try { jwk = await fetchKey(kid); } catch { throw new WebhookVerificationError('key_fetch_failed'); }
-    if (!jwk) throw new WebhookVerificationError('unknown_key');
+    try { jwk = await fetchKey(kid); } catch { miss(); throw new WebhookVerificationError('key_fetch_failed'); }
+    if (!jwk) { miss(); throw new WebhookVerificationError('unknown_key'); }
     if (jwk.expired_at) {
       cache.delete(kid);
       throw new WebhookVerificationError('key_expired');

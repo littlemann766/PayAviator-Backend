@@ -27,10 +27,10 @@ export function fakePlaid(handlers = {}) {
   };
 }
 
-export function buildApp({ config = testConfig(), store = new MemoryStore(), plaid = fakePlaid(), webhookVerifier, syncItem, googlePlay = null, pubsubVerifier = null, integrity = null, stripe = null, notifyReconnect = null } = {}) {
+export function buildApp({ config = testConfig(), store = new MemoryStore(), plaid = fakePlaid(), webhookVerifier, syncItem, googlePlay = null, pubsubVerifier = null, integrity = null, stripe = null, notifyReconnect = null, tokenVerifier = null } = {}) {
   const app = createApp({
     config, store, plaid, log: silentLog, googlePlay, pubsubVerifier, integrity, stripe, notifyReconnect,
-    tokenVerifier: createTokenVerifier(config.auth),
+    tokenVerifier: tokenVerifier || createTokenVerifier(config.auth),
     webhookVerifier: webhookVerifier || (async () => { throw new Error('no verifier'); }),
     syncItem: syncItem || (async item => ({ item_id: item.itemId })),
   });

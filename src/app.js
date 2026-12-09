@@ -103,15 +103,28 @@ export function createApp({ config, store, plaid, tokenVerifier, webhookVerifier
   });
 
   // Plaid webhooks: raw body is required to verify request_body_sha256.
-  app.post('/api/plaid/webhook', express.raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
-    let payload;
+  // Replay guard: a verified Plaid-Verification JWT is accepted once; an identical re-send inside the
+  // 5-minute signature window is acknowledged (200) but not processed again.
+  const seenWebhooks = new Map(); // sha256(jwt) -> expiry ms
+  const webhookLimiter = rateLimit({ windowMs: 60 * 1000, limit: 300, standardHeaders: 'draft-8', legacyHeaders: false });
+  app.post('/api/plaid/webhook', webhookLimiter, express.raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
+    let payload, jwtHash;
     try {
       await webhookVerifier(req.body, req.get('plaid-verification'));
       payload = JSON.parse(req.body.toString('utf8'));
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('bad_payload');
+      jwtHash = sha256Hex(`${req.get('plaid-verification')}|${sha256Hex(req.body)}`); // signature + exact body
     } catch (e) {
       log.warn('webhook rejected', { reason: e.message });
       return res.status(401).json({ error: 'invalid_webhook' });
     }
+    const t = Date.now();
+    if ((seenWebhooks.get(jwtHash) || 0) > t) {
+      log.warn('webhook replay ignored', { webhook_type: payload.webhook_type, webhook_code: payload.webhook_code, item_id: payload.item_id });
+      return res.json({ received: true, duplicate: true });
+    }
+    if (seenWebhooks.size > 5000) for (const [k, exp] of seenWebhooks) if (exp <= t) seenWebhooks.delete(k);
+    seenWebhooks.set(jwtHash, t + 6 * 60 * 1000);
     try {
       const { background } = await handleWebhook(payload, { store, syncItem, log, isPaused: itemIsPaused, notifyReconnect, refreshBalances });
       res.json({ received: true });
@@ -432,14 +445,16 @@ export function createApp({ config, store, plaid, tokenVerifier, webhookVerifier
         throw gateError(402, gate.limitBody('account_already_used_free'));
       }
     }
+    // metadata comes from the client: keep it to short strings so it cannot bloat rows or carry objects.
+    const clip = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
     await store.putItem({
       userId, itemId: ex.item_id, accessToken: ex.access_token,
-      institutionId: institution.institution_id || institution.id || '', institutionName: institution.name || '',
+      institutionId: clip(institution.institution_id || institution.id, 100), institutionName: clip(institution.name, 200),
     });
     if (gate.free) await store.claimFreeTier(userId, ex.item_id, [...fps, gate.device]);
     await store.markExchanged(hash, userId, ex.item_id);
     log.info('item linked', { user_id: userId, item_id: ex.item_id, request_id: ex.request_id });
-    return { connected: true, item_id: ex.item_id, institution: institution.name || null };
+    return { connected: true, item_id: ex.item_id, institution: clip(institution.name, 200) || null };
   }
 
   /** Completes update mode once Plaid reports the Item healthy again. */

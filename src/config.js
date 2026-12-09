@@ -105,6 +105,8 @@ export function loadConfig(env = process.env) {
       jwksUrl: FIREBASE_JWKS_URL,
       issuer: `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`,
       audience: env.FIREBASE_PROJECT_ID,
+      // Optional: public Firebase Web API key; enables the deleted/disabled/revoked-account check (accountStatus.js).
+      accountCheckApiKey: /^AIza[0-9A-Za-z_-]{30,}$/.test(String(env.FIREBASE_WEB_API_KEY || '').trim()) ? String(env.FIREBASE_WEB_API_KEY).trim() : null,
       algorithms: ['RS256'],
     };
   } else if (env.AUTH_JWKS_URL) {
