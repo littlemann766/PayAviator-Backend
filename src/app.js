@@ -13,6 +13,7 @@ import { checkVerdict } from './integrity.js';
 import { stripeRoutes, stripeWebhookRoute } from './stripeBilling.js';
 import { FREE_BANK_LIMIT, PAUSE_REASON, billingSummary, entitlementFromPurchase, isEntitlementActive, applyPause, isPaused } from './billing.js';
 import { SYNC_LIMITS } from './cloudSync.js';
+import { createRtdnProcessor, decodeEnvelope } from './rtdn.js';
 import { isValidFcmToken, PLATFORMS } from './push.js';
 
 /** Items in these states cannot be used until the user completes update mode. */
@@ -91,7 +92,7 @@ export function createApp({ config, store, plaid, tokenVerifier, webhookVerifier
   app.get('/', publicLimiter, (_req, res) => res.json({ status: 'ok', app: 'PayAviator', version: config.appVersion }));
   app.get('/api/health', publicLimiter, (_req, res) => res.json({
     status: 'ok', app: 'PayAviator', version: config.appVersion, plaidEnvironment: config.plaid.env,
-    plaidConfigured: config.plaid.configured, webhookConfigured: Boolean(config.plaid.webhookUrl), ...health(),
+    plaidConfigured: config.plaid.configured, webhookConfigured: Boolean(config.plaid.webhookUrl), rtdnConfigured: Boolean(googlePlay && pubsubVerifier), ...health(),
   }));
 
   // OAuth/app-to-app handoff page for Hosted Link: immediately returns to the app's custom scheme.
@@ -147,40 +148,36 @@ export function createApp({ config, store, plaid, tokenVerifier, webhookVerifier
   const billingReady = () => Boolean(config.billing?.configured && googlePlay);
   const notConfigured = res => res.status(503).json({ error: 'billing_not_configured', code: 'BILLING_NOT_CONFIGURED' });
 
-  /** Fetch a purchase from Google, store it for userId, acknowledge if needed. Returns the entitlement. */
-  async function refreshPurchase({ userId, productId, purchaseToken }) {
-    const p = await googlePlay.getSubscription(purchaseToken);
-    const ent = entitlementFromPurchase(p, productId);
-    const tokenHash = sha256Hex(purchaseToken);
-    await store.putEntitlement({ tokenHash, userId, productId, state: ent.state, expiresAt: ent.expiresAt });
-    // An upgrade/resubscribe replaces the old token: mark the old one superseded.
-    if (ent.linkedPurchaseToken) {
-      const old = await store.getEntitlementByTokenHash(sha256Hex(ent.linkedPurchaseToken));
-      if (old && old.userId === userId) await store.putEntitlement({ ...old, state: 'SUPERSEDED' });
-    }
-    return { ...ent, tokenHash };
-  }
+  const rtdn = googlePlay ? createRtdnProcessor({ config, store, googlePlay, log }) : null;
+  /** Fetch a purchase from Google, store it for userId, supersede a linked old token. Returns the entitlement. */
+  const refreshPurchase = args => rtdn.refreshPurchase(args);
 
-  app.post('/api/billing/google-play/rtdn', publicLimiter, express.json({ limit: '100kb' }), async (req, res) => {
+  // Google Play Real-Time Developer Notifications (Pub/Sub push). Fails closed: no verifier/config => 503, bad or missing
+  // OIDC identity => 401 before anything is read. The payload is only a hint; process() re-fetches state from Google.
+  // Replay guard: a Pub/Sub messageId that was fully processed is acknowledged (204) without being processed again.
+  const seenRtdn = new Map(); // messageId -> expiry ms
+  const rtdnLimiter = rateLimit({ windowMs: 60 * 1000, limit: 300, standardHeaders: 'draft-8', legacyHeaders: false });
+  app.post('/api/billing/google-play/rtdn', rtdnLimiter, express.json({ limit: '64kb' }), async (req, res) => {
     if (!billingReady() || !pubsubVerifier) return notConfigured(res);
     try { await pubsubVerifier(req.get('authorization')); } catch (e) {
       log.warn('rtdn rejected', { reason: e.message });
       return res.status(401).json({ error: 'invalid_push', code: 'INVALID_PUSH' });
     }
-    let n;
-    try { n = JSON.parse(Buffer.from(String(req.body?.message?.data || ''), 'base64').toString('utf8')); } catch { n = null; }
-    const sub = n?.subscriptionNotification;
-    // Ack (2xx) anything we do not act on so Pub/Sub stops redelivering it.
-    if (!sub?.purchaseToken || n.packageName !== config.billing.packageName) return res.status(204).end();
+    // Ack (2xx) anything we cannot or do not act on, so Pub/Sub stops redelivering it.
+    const env = decodeEnvelope(req.body);
+    if (!env) { log.warn('rtdn ignored', { outcome: 'undecodable' }); return res.status(204).end(); }
+    const t = Date.now();
+    if (env.messageId && (seenRtdn.get(env.messageId) || 0) > t) { log.info('rtdn replay ignored', { message_id: env.messageId }); return res.status(204).end(); }
     try {
-      const known = await store.getEntitlementByTokenHash(sha256Hex(sub.purchaseToken));
-      if (!known) return res.status(204).end(); // not yet claimed by a user via /verify
-      const ent = await refreshPurchase({ userId: known.userId, productId: sub.subscriptionId || known.productId, purchaseToken: sub.purchaseToken });
-      log.info('rtdn processed', { notification_type: sub.notificationType, state: ent.state });
+      await rtdn.process(env.notification, { messageId: env.messageId });
+      if (env.messageId) {
+        if (seenRtdn.size > 5000) for (const [k, exp] of seenRtdn) if (exp <= t) seenRtdn.delete(k);
+        seenRtdn.set(env.messageId, t + 60 * 60 * 1000);
+      }
       res.status(204).end();
     } catch (e) {
-      log.error('rtdn processing failed', { error_message: e.message });
-      res.status(500).json({ error: 'rtdn_failed' }); // Pub/Sub will retry.
+      if (!e.retry) log.error('rtdn processing failed', { message_id: env.messageId, status: e?.response?.status || e?.status, error_message: e.message });
+      res.status(500).json({ error: 'rtdn_failed' }); // Pub/Sub will retry with backoff.
     }
   });
 

@@ -168,6 +168,8 @@ export function loadConfig(env = process.env) {
     productIds: playProductIds,
     rtdnAudience: env.GOOGLE_PLAY_RTDN_AUDIENCE || null,
     rtdnServiceAccountEmail: env.GOOGLE_PLAY_RTDN_SERVICE_ACCOUNT || null,
+    // Hourly check of Google's voided-purchases list (refunds/chargebacks) as a backstop to RTDN. On unless set to 'false'.
+    voidedSweep: String(env.GOOGLE_PLAY_VOIDED_SWEEP || 'true').toLowerCase() !== 'false',
     // Owner/comp accounts (Firebase UIDs): unlimited banks, no subscription, skip free-tier checks.
     // Founders (FOUNDER_FIREBASE_UIDS) always count as comp too; they additionally get tier 'founder'.
     compUids: new Set([...list(env.COMP_FIREBASE_UIDS), ...list(env.FOUNDER_FIREBASE_UIDS)]),

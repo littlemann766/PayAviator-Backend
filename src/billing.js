@@ -81,6 +81,7 @@ export function entitlementFromPurchase(p, productId) {
     acknowledged: p?.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED',
     productMatches: Boolean(line),
     linkedPurchaseToken: p?.linkedPurchaseToken || null,
+    latestOrderId: typeof p?.latestOrderId === 'string' ? p.latestOrderId : null,
   };
 }
 
@@ -92,6 +93,14 @@ export function createGooglePlayClient({ serviceAccount, packageName }) {
     async getSubscription(purchaseToken) {
       const client = await auth.getClient();
       const r = await client.request({ url: `${base}/subscriptionsv2/tokens/${encodeURIComponent(purchaseToken)}` });
+      return r.data;
+    },
+    /** Refunds, chargebacks and revocations Google voided since startTime (ms, at most 30 days back). */
+    async listVoidedPurchases({ startTime, pageToken } = {}) {
+      const client = await auth.getClient();
+      const qs = new URLSearchParams({ type: '1', maxResults: '1000', startTime: String(Math.floor(startTime)) });
+      if (pageToken) qs.set('token', pageToken);
+      const r = await client.request({ url: `${base}/voidedpurchases?${qs}` });
       return r.data;
     },
     async acknowledge(productId, purchaseToken) {
@@ -109,7 +118,9 @@ export function createPubSubVerifier({ audience, serviceAccountEmail }) {
     if (!m) throw new Error('missing bearer');
     const ticket = await client.verifyIdToken({ idToken: m[1], audience });
     const p = ticket.getPayload() || {};
-    if (!p.email_verified || (serviceAccountEmail && p.email !== serviceAccountEmail)) throw new Error('unexpected push identity');
+    // Fail closed: the push service account email is mandatory (audience alone would accept any Google identity).
+    if (!serviceAccountEmail) throw new Error('push identity not configured');
+    if (!p.email_verified || p.email !== serviceAccountEmail) throw new Error('unexpected push identity');
     return p;
   };
 }

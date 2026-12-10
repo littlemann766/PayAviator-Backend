@@ -13,6 +13,7 @@ import { createMessagingClient, createReconnectNotifier } from './src/push.js';
 import { createIntegrityClient } from './src/integrity.js';
 import { createStripeClient } from './src/stripeBilling.js';
 import { createGooglePlayClient, createPubSubVerifier } from './src/billing.js';
+import { createRtdnProcessor } from './src/rtdn.js';
 
 let config, warnings;
 try {
@@ -80,9 +81,17 @@ setInterval(purgeFreeTier, 60 * 60 * 1000).unref();
 
 const integrity = config.integrity.configured ? createIntegrityClient(config.integrity) : null;
 const googlePlay = config.billing.configured ? createGooglePlayClient(config.billing) : null;
-const pubsubVerifier = config.billing.configured && config.billing.rtdnAudience
+const pubsubVerifier = config.billing.configured && config.billing.rtdnAudience && config.billing.rtdnServiceAccountEmail
   ? createPubSubVerifier({ audience: config.billing.rtdnAudience, serviceAccountEmail: config.billing.rtdnServiceAccountEmail })
   : null;
+if (config.billing.configured && !pubsubVerifier) log.warn('rtdn_not_configured: set GOOGLE_PLAY_RTDN_AUDIENCE and GOOGLE_PLAY_RTDN_SERVICE_ACCOUNT; /api/billing/google-play/rtdn returns 503');
+if (googlePlay && config.billing.voidedSweep) {
+  // Safety net for refunds/chargebacks whose notification was missed: on startup (after 1 min) and hourly.
+  const sweeper = createRtdnProcessor({ config, store, googlePlay, log });
+  const sweep = () => sweeper.sweepVoided().then(r => { if (r.voided || r.error) log.info('voided sweep done', r); });
+  setTimeout(sweep, 60 * 1000).unref();
+  setInterval(sweep, 60 * 60 * 1000).unref();
+}
 if (!googlePlay) log.warn('billing_not_configured: /api/billing/google-play/* return 503; free one-bank limit still enforced');
 
 const stripe = config.stripe.configured ? createStripeClient(config.stripe.secretKey) : null;
