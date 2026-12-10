@@ -5,7 +5,7 @@ import Stripe from 'stripe';
 import { SignJWT } from 'jose';
 import { buildApp, testConfig, JWT_SECRET } from './helpers.js';
 import { MemoryStore } from '../src/store.js';
-import { stripeState, stripePeriodEnd, stripeEntitlementKey } from '../src/stripeBilling.js';
+import { stripeState, stripePeriodEnd, stripeEntitlementKey, STRIPE_HANDLED_EVENTS, stripeKeyLivemode } from '../src/stripeBilling.js';
 
 const WHSEC = 'whsec_test_secret_for_unit_tests_only';
 const ENV = { STRIPE_SECRET_KEY: 'sk_test_dummy', STRIPE_WEBHOOK_SECRET: WHSEC, STRIPE_PRICE_MONTHLY: 'price_month', STRIPE_PRICE_YEARLY: 'price_year' };
@@ -183,4 +183,109 @@ test('stripe event ids are purged after 30 days', async () => {
   await s.markStripeEvent('new', 't');
   assert.equal(await s.purgeStripeEvents(30), 1);
   assert.equal(await s.hasStripeEvent('old'), false); assert.equal(await s.hasStripeEvent('new'), true);
+});
+
+// ---------- Stripe hardening (Dec 10, 2026) ----------
+
+const LIVE_ENV = { ...ENV, STRIPE_SECRET_KEY: 'sk_live_dummy' };
+
+test('handled event list is exactly the six subscription events', () => {
+  assert.deepEqual([...STRIPE_HANDLED_EVENTS].sort(), [
+    'checkout.session.completed', 'customer.subscription.created', 'customer.subscription.deleted',
+    'customer.subscription.updated', 'invoice.paid', 'invoice.payment_failed',
+  ]);
+  assert.equal(stripeKeyLivemode('sk_live_x'), true);
+  assert.equal(stripeKeyLivemode('rk_live_x'), true);
+  assert.equal(stripeKeyLivemode('sk_test_x'), false);
+  assert.equal(stripeKeyLivemode('rk_test_x'), false);
+  assert.equal(stripeKeyLivemode(''), null);
+});
+
+test('signature over exact raw bytes: re-serialized / altered body is rejected; stale timestamp is rejected', async () => {
+  const { app, store } = setup();
+  const payload = JSON.stringify(completed('evt_raw'));
+  const header = webhooks.generateTestHeaderString({ payload, secret: WHSEC });
+  // Same JSON content, different bytes (extra space) -> signature mismatch.
+  const altered = payload.replace('{', '{ ');
+  const r1 = await request(app).post('/api/billing/stripe/webhook').set('Stripe-Signature', header).set('Content-Type', 'application/json').send(altered);
+  assert.equal(r1.status, 400);
+  // Correctly signed but 10 minutes old -> outside the 5-minute tolerance.
+  const old = webhooks.generateTestHeaderString({ payload, secret: WHSEC, timestamp: Math.floor(Date.now() / 1000) - 600 });
+  const r2 = await request(app).post('/api/billing/stripe/webhook').set('Stripe-Signature', old).set('Content-Type', 'application/json').send(payload);
+  assert.equal(r2.status, 400);
+  assert.equal(await store.hasStripeEvent('evt_raw'), false);
+  // Exact bytes, fresh -> ok.
+  const r3 = await request(app).post('/api/billing/stripe/webhook').set('Stripe-Signature', header).set('Content-Type', 'application/json').send(payload);
+  assert.equal(r3.status, 200);
+});
+
+test('unhandled event types are acknowledged and ignored without Stripe calls or event rows', async () => {
+  const { app, store, stripe } = setup();
+  for (const [i, type] of ['charge.refunded', 'charge.dispute.created', 'payment_intent.succeeded', 'customer.created'].entries()) {
+    const r = await send(app, { id: `evt_ign_${i}`, type, data: { object: { id: 'ch_1' } } });
+    assert.equal(r.status, 200); assert.equal(r.body.ignored, true);
+    assert.equal(await store.hasStripeEvent(`evt_ign_${i}`), false);
+  }
+  assert.equal(stripe.calls.length, 0);
+});
+
+test('test-mode event on a live key is ignored (and live event on a test key)', async () => {
+  const live = setup({ env: LIVE_ENV });
+  let r = await send(live.app, { ...completed('evt_tm'), livemode: false });
+  assert.equal(r.status, 200); assert.equal(r.body.ignored, 'livemode_mismatch');
+  assert.equal((await status(live.app)).plan, 'free');
+  r = await send(live.app, { ...completed('evt_lm'), livemode: true });
+  assert.equal(r.status, 200); assert.equal((await status(live.app)).plan, 'premium');
+
+  const tst = setup();
+  r = await send(tst.app, { ...completed('evt_lm2'), livemode: true });
+  assert.equal(r.body.ignored, 'livemode_mismatch');
+  assert.equal((await status(tst.app)).plan, 'free');
+});
+
+test('signed payload without a valid event id is rejected', async () => {
+  const { app } = setup();
+  for (const id of [undefined, '', 'not_an_event', 42]) {
+    const r = await send(app, { id, type: 'checkout.session.completed', data: { object: {} } });
+    assert.equal(r.status, 400); assert.equal(r.body.error, 'invalid_event');
+  }
+});
+
+test('concurrent duplicate delivery: second gets 503 (Stripe retries), event processed once', async () => {
+  const { app, store, stripe } = setup();
+  let release; const gate = new Promise(r => { release = r; });
+  const orig = stripe.subscriptions.retrieve;
+  stripe.subscriptions.retrieve = async id => { await gate; return orig(id); };
+  const first = send(app, completed('evt_cc')).then(r => r);
+  await new Promise(r => setTimeout(r, 50));
+  const second = await send(app, completed('evt_cc'));
+  assert.equal(second.status, 503);
+  release();
+  assert.equal((await first).status, 200);
+  const third = await send(app, completed('evt_cc'));
+  assert.equal(third.status, 200); assert.equal(third.body.duplicate, true);
+  assert.equal(stripe.calls.filter(c => c[0] === 'retrieve').length, 1);
+  assert.equal(await store.hasStripeEvent('evt_cc'), true);
+});
+
+test('metadata edited to another uid cannot take over a subscription already linked to its customer', async () => {
+  const { app, store, stripe } = setup();
+  await send(app, completed()); // u1 <-> cus_1, entitlement stripe_sub:sub_1 owned by u1
+  stripe.subs.sub_1 = sub({ status: 'canceled', metadata: { uid: 'attacker' } });
+  const r = await send(app, { id: 'evt_steal', type: 'customer.subscription.updated', data: { object: stripe.subs.sub_1 } });
+  assert.equal(r.status, 200);
+  const ent = await store.getEntitlementByTokenHash('stripe_sub:sub_1');
+  assert.equal(ent.userId, 'u1');
+  assert.equal(ent.state, 'SUBSCRIPTION_STATE_EXPIRED', 'state still follows Stripe for the real owner');
+  assert.equal(await store.getUserByStripeCustomer('cus_1'), 'u1');
+  assert.equal(await store.getStripeCustomer('attacker'), null);
+});
+
+test('checkout session for a customer already linked to another user does not relink the customer', async () => {
+  const { app, store } = setup();
+  await store.putStripeCustomer('u1', 'cus_1');
+  const r = await send(app, { id: 'evt_relink', type: 'checkout.session.completed', data: { object: { mode: 'subscription', client_reference_id: 'u2', customer: 'cus_1', subscription: 'sub_1' } } });
+  assert.equal(r.status, 200);
+  assert.equal(await store.getUserByStripeCustomer('cus_1'), 'u1');
+  assert.equal((await store.getEntitlementByTokenHash('stripe_sub:sub_1')).userId, 'u1');
 });

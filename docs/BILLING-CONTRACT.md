@@ -84,3 +84,12 @@ https://<backend>/api/billing/stripe/webhook with the events above, enable the c
 - Future work (not built): phone-only sign-in. Server still requires a verified email for bank linking; phone-only accounts need that check changed.
 
 - Stripe Checkout is cards only (`payment_method_types:['card']`). New Stripe customers get `customer_email` prefilled from the Firebase token's `email` claim; returning customers reuse their stored Stripe customer.
+
+## Update 2026-12-10: Stripe webhook hardening
+- Signature is verified on the exact raw body with a pinned 300 s timestamp tolerance; signed payloads without an `evt_...` id are 400.
+- `livemode` must match the configured key (sk/rk_live vs sk/rk_test); mismatches are acked and ignored.
+- Only the six handled events (checkout.session.completed, customer.subscription.created/updated/deleted, invoice.paid,
+  invoice.payment_failed) are processed; any other event is acked with `{received:true, ignored:true}` and not stored.
+- A redelivery that arrives while the same event id is still being processed gets 503 so Stripe retries later.
+- Owner resolution: the stored Stripe customer -> user link wins over subscription/invoice metadata, so metadata edited in the
+  Stripe dashboard cannot move an existing entitlement to another user. A Stripe customer already linked to another user is not relinked.
