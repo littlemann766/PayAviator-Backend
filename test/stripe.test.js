@@ -5,7 +5,8 @@ import Stripe from 'stripe';
 import { SignJWT } from 'jose';
 import { buildApp, testConfig, JWT_SECRET } from './helpers.js';
 import { MemoryStore } from '../src/store.js';
-import { stripeState, stripePeriodEnd, stripeEntitlementKey, STRIPE_HANDLED_EVENTS, stripeKeyLivemode } from '../src/stripeBilling.js';
+import { VOIDED_STATE } from '../src/rtdn.js';
+import { stripeState, stripePeriodEnd, stripeEntitlementKey, STRIPE_HANDLED_EVENTS, stripeKeyLivemode, DISPUTED_STATE } from '../src/stripeBilling.js';
 
 const WHSEC = 'whsec_test_secret_for_unit_tests_only';
 const ENV = { STRIPE_SECRET_KEY: 'sk_test_dummy', STRIPE_WEBHOOK_SECRET: WHSEC, STRIPE_PRICE_MONTHLY: 'price_month', STRIPE_PRICE_YEARLY: 'price_year' };
@@ -189,8 +190,9 @@ test('stripe event ids are purged after 30 days', async () => {
 
 const LIVE_ENV = { ...ENV, STRIPE_SECRET_KEY: 'sk_live_dummy' };
 
-test('handled event list is exactly the six subscription events', () => {
+test('handled event list is exactly the six subscription events plus refund/dispute events', () => {
   assert.deepEqual([...STRIPE_HANDLED_EVENTS].sort(), [
+    'charge.dispute.closed', 'charge.dispute.created', 'charge.refunded',
     'checkout.session.completed', 'customer.subscription.created', 'customer.subscription.deleted',
     'customer.subscription.updated', 'invoice.paid', 'invoice.payment_failed',
   ]);
@@ -221,7 +223,7 @@ test('signature over exact raw bytes: re-serialized / altered body is rejected; 
 
 test('unhandled event types are acknowledged and ignored without Stripe calls or event rows', async () => {
   const { app, store, stripe } = setup();
-  for (const [i, type] of ['charge.refunded', 'charge.dispute.created', 'payment_intent.succeeded', 'customer.created'].entries()) {
+  for (const [i, type] of ['charge.succeeded', 'charge.dispute.funds_withdrawn', 'payment_intent.succeeded', 'customer.created'].entries()) {
     const r = await send(app, { id: `evt_ign_${i}`, type, data: { object: { id: 'ch_1' } } });
     assert.equal(r.status, 200); assert.equal(r.body.ignored, true);
     assert.equal(await store.hasStripeEvent(`evt_ign_${i}`), false);
@@ -288,4 +290,214 @@ test('checkout session for a customer already linked to another user does not re
   assert.equal(r.status, 200);
   assert.equal(await store.getUserByStripeCustomer('cus_1'), 'u1');
   assert.equal((await store.getEntitlementByTokenHash('stripe_sub:sub_1')).userId, 'u1');
+});
+
+// ---------- Refunds and chargebacks ----------
+
+/** App with a paid subscription for u1 (sub_1 / cus_1 / invoice in_1 / pi_1 / ch_1) and a fake Stripe that can answer the lookups. */
+async function paid({ env = ENV, invoicePayments = true, latestInvoice = 'in_1', invoiceReadable = true } = {}) {
+  const ctx = setup({ env, subs: { sub_1: sub({ latest_invoice: latestInvoice }) } });
+  const { stripe } = ctx;
+  stripe.invoices = { retrieve: async id => {
+    stripe.calls.push(['invoice', id]);
+    if (!invoiceReadable) { const e = new Error('permission'); e.type = 'StripePermissionError'; throw e; }
+    return { id, parent: { subscription_details: { subscription: 'sub_1' } } };
+  } };
+  if (invoicePayments) stripe.invoicePayments = { list: async p => { stripe.calls.push(['invoicePayments', p]); return { data: p.payment.payment_intent === 'pi_1' ? [{ invoice: 'in_1' }] : [] }; } };
+  stripe.charges = { retrieve: async id => { stripe.calls.push(['charge', id]); return id === 'ch_1' ? { id, customer: 'cus_1', payment_intent: 'pi_1' } : { id, customer: 'cus_other', payment_intent: 'pi_other' }; } };
+  assert.equal((await send(ctx.app, completed('evt_paid'))).status, 200);
+  assert.equal((await status(ctx.app)).plan, 'premium');
+  return ctx;
+}
+let evn = 0;
+const refund = (o = {}) => ({ id: `evt_rf_${++evn}`, type: 'charge.refunded', data: { object: { id: 'ch_1', amount: 399, amount_refunded: 399, refunded: true, currency: 'usd', customer: 'cus_1', payment_intent: 'pi_1', ...o } } });
+const dispute = (type, st, o = {}) => ({ id: `evt_dp_${++evn}`, type, data: { object: { id: 'dp_1', charge: 'ch_1', payment_intent: 'pi_1', status: st, ...o } } });
+const entOf = (store, id = 'sub_1') => store.getEntitlementByTokenHash(`stripe_sub:${id}`);
+
+test('full refund revokes Plus immediately (state VOIDED, same as Play voids); idempotent on redelivery', async () => {
+  const { app, store, stripe } = await paid();
+  const ev = refund();
+  assert.equal((await send(app, ev)).status, 200);
+  const s = await status(app); assert.equal(s.plan, 'free'); assert.equal(s.source, null);
+  assert.equal((await entOf(store)).state, VOIDED_STATE);
+  assert.equal((await send(app, ev)).body.duplicate, true);
+  // a different event id for the same refund is a no-op too
+  assert.equal((await send(app, refund())).status, 200);
+  assert.equal((await entOf(store)).state, VOIDED_STATE);
+  assert.ok(stripe.calls.some(c => c[0] === 'invoicePayments'), 'charge mapped via payment_intent -> invoice');
+});
+
+test('full refund detected by amount_refunded >= amount even if refunded flag is absent', async () => {
+  const { app } = await paid();
+  await send(app, refund({ refunded: false, amount_refunded: 399 }));
+  assert.equal((await status(app)).plan, 'free');
+});
+
+test('partial refund: logged only, access unchanged', async () => {
+  const { app, store } = await paid();
+  const r = await send(app, refund({ refunded: false, amount_refunded: 100 }));
+  assert.equal(r.status, 200);
+  assert.equal((await status(app)).plan, 'premium');
+  assert.equal((await entOf(store)).state, 'SUBSCRIPTION_STATE_ACTIVE');
+});
+
+test('partial refund that later becomes a full refund revokes on the final event', async () => {
+  const { app } = await paid();
+  await send(app, refund({ refunded: false, amount_refunded: 100 }));
+  assert.equal((await status(app)).plan, 'premium');
+  await send(app, refund({ refunded: true, amount_refunded: 399 }));
+  assert.equal((await status(app)).plan, 'free');
+});
+
+test('refund of an OLDER invoice does not revoke the current paid period', async () => {
+  const { app } = await paid({ latestInvoice: 'in_2' });
+  await send(app, refund());
+  assert.equal((await status(app)).plan, 'premium');
+});
+
+test('refund maps via charge.invoice (older API versions) and via customer link when invoice reads are not permitted', async () => {
+  const a = await paid();
+  await send(a.app, refund({ invoice: 'in_1' }));
+  assert.equal((await status(a.app)).plan, 'free');
+  assert.ok(!a.stripe.calls.some(c => c[0] === 'invoicePayments'), 'charge.invoice used directly');
+
+  const b = await paid({ invoiceReadable: false });
+  await send(b.app, refund());
+  assert.equal((await status(b.app)).plan, 'free', 'fallback: customer -> user -> its single stripe entitlement');
+});
+
+test('refund / dispute for something that is not a PayAviator subscription is acked and changes nothing', async () => {
+  const { app, store } = await paid();
+  const r1 = await send(app, refund({ customer: 'cus_other', payment_intent: 'pi_other', id: 'ch_other' }));
+  assert.equal(r1.status, 200);
+  const r2 = await send(app, dispute('charge.dispute.created', 'needs_response', { charge: 'ch_other', payment_intent: 'pi_other' }));
+  assert.equal(r2.status, 200);
+  assert.equal((await entOf(store)).state, 'SUBSCRIPTION_STATE_ACTIVE');
+  assert.equal((await status(app)).plan, 'premium');
+});
+
+test('dispute opened revokes immediately; later subscription events do not restore it', async () => {
+  const { app, store, stripe } = await paid();
+  assert.equal((await send(app, dispute('charge.dispute.created', 'needs_response'))).status, 200);
+  assert.equal((await entOf(store)).state, DISPUTED_STATE);
+  assert.equal((await status(app)).plan, 'free');
+  // Stripe still says active; ordinary events must not lift the revocation.
+  await send(app, { id: 'evt_u1', type: 'customer.subscription.updated', data: { object: stripe.subs.sub_1 } });
+  await send(app, { id: 'evt_u2', type: 'invoice.paid', data: { object: { subscription: 'sub_1' } } });
+  assert.equal((await entOf(store)).state, DISPUTED_STATE);
+  assert.equal((await status(app)).plan, 'free');
+});
+
+test('dispute inquiry (warning_*) is logged only, no revocation', async () => {
+  const { app } = await paid();
+  await send(app, dispute('charge.dispute.created', 'warning_needs_response'));
+  assert.equal((await status(app)).plan, 'premium');
+});
+
+test('dispute won: restores only while the subscription is still active and paid', async () => {
+  const { app, store, stripe } = await paid();
+  await send(app, dispute('charge.dispute.created', 'needs_response'));
+  assert.equal((await status(app)).plan, 'free');
+  await send(app, dispute('charge.dispute.closed', 'won'));
+  const s = await status(app); assert.equal(s.plan, 'premium'); assert.equal(s.source, 'stripe');
+  assert.equal((await entOf(store)).state, 'SUBSCRIPTION_STATE_ACTIVE');
+  // closing again is a no-op
+  await send(app, dispute('charge.dispute.closed', 'won'));
+  assert.equal((await status(app)).plan, 'premium');
+  assert.ok(stripe.calls.length > 0);
+});
+
+test('dispute won but subscription is past_due / canceled: stays revoked, comes back only with a later paid period', async () => {
+  for (const st of ['past_due', 'canceled', 'unpaid']) {
+    const { app, store, stripe } = await paid();
+    await send(app, dispute('charge.dispute.created', 'needs_response'));
+    stripe.subs.sub_1 = sub({ status: st, latest_invoice: 'in_1' });
+    await send(app, dispute('charge.dispute.closed', 'won'));
+    assert.equal((await status(app)).plan, 'free', st);
+    assert.equal((await entOf(store)).state, VOIDED_STATE, st);
+  }
+  // later paid renewal (new period end, status active) restores it
+  const { app, store, stripe } = await paid();
+  await send(app, dispute('charge.dispute.created', 'needs_response'));
+  stripe.subs.sub_1 = sub({ status: 'past_due' });
+  await send(app, dispute('charge.dispute.closed', 'won'));
+  assert.equal((await status(app)).plan, 'free');
+  stripe.subs.sub_1 = sub({ status: 'past_due', items: { data: [{ price: { id: 'price_month' }, current_period_end: future(60) }] } });
+  await send(app, { id: 'evt_r1', type: 'invoice.payment_failed', data: { object: { subscription: 'sub_1' } } });
+  assert.equal((await status(app)).plan, 'free', 'renewal that is not paid does not restore');
+  stripe.subs.sub_1 = sub({ items: { data: [{ price: { id: 'price_month' }, current_period_end: future(60) }] } });
+  await send(app, { id: 'evt_r2', type: 'invoice.paid', data: { object: { subscription: 'sub_1' } } });
+  assert.equal((await status(app)).plan, 'premium');
+  assert.equal((await entOf(store)).state, 'SUBSCRIPTION_STATE_ACTIVE');
+});
+
+test('dispute lost: stays revoked, also after later ordinary events', async () => {
+  const { app, store, stripe } = await paid();
+  await send(app, dispute('charge.dispute.created', 'needs_response'));
+  await send(app, dispute('charge.dispute.closed', 'lost'));
+  assert.equal((await entOf(store)).state, VOIDED_STATE);
+  await send(app, { id: 'evt_l1', type: 'customer.subscription.updated', data: { object: stripe.subs.sub_1 } });
+  assert.equal((await status(app)).plan, 'free');
+  assert.equal((await entOf(store)).state, VOIDED_STATE);
+});
+
+test('lost dispute without a prior created event (endpoint added late) still revokes', async () => {
+  const { app } = await paid();
+  await send(app, dispute('charge.dispute.closed', 'lost'));
+  assert.equal((await status(app)).plan, 'free');
+});
+
+test('won dispute never restores a refunded subscription; refund during an open dispute makes it permanent', async () => {
+  const { app, store } = await paid();
+  await send(app, dispute('charge.dispute.created', 'needs_response'));
+  await send(app, refund());
+  assert.equal((await entOf(store)).state, VOIDED_STATE);
+  await send(app, dispute('charge.dispute.closed', 'won'));
+  assert.equal((await status(app)).plan, 'free');
+  assert.equal((await entOf(store)).state, VOIDED_STATE);
+});
+
+test('refunded sub: ordinary events keep it revoked until a later PAID period; unpaid renewal does not restore', async () => {
+  const { app, store, stripe } = await paid();
+  await send(app, refund());
+  await send(app, { id: 'evt_o1', type: 'invoice.paid', data: { object: { subscription: 'sub_1' } } });
+  assert.equal((await status(app)).plan, 'free');
+  stripe.subs.sub_1 = sub({ status: 'past_due', items: { data: [{ price: { id: 'price_month' }, current_period_end: future(60) }] } });
+  await send(app, { id: 'evt_o2', type: 'invoice.payment_failed', data: { object: { subscription: 'sub_1' } } });
+  assert.equal((await status(app)).plan, 'free');
+  stripe.subs.sub_1 = sub({ items: { data: [{ price: { id: 'price_month' }, current_period_end: future(60) }] } });
+  await send(app, { id: 'evt_o3', type: 'invoice.paid', data: { object: { subscription: 'sub_1' } } });
+  assert.equal((await status(app)).plan, 'premium');
+  assert.equal((await entOf(store)).state, 'SUBSCRIPTION_STATE_ACTIVE');
+});
+
+test('refund/dispute events: bad signature rejected, test-mode event on a live key ignored, no Stripe cancel/refund calls made', async () => {
+  const { app, stripe } = await paid({ env: LIVE_ENV });
+  const ev = refund();
+  assert.equal((await send(app, ev, 'whsec_wrong')).status, 400);
+  assert.equal((await status(app)).plan, 'premium');
+  const r = await send(app, { ...refund(), livemode: false });
+  assert.equal(r.body.ignored, 'livemode_mismatch');
+  assert.equal((await status(app)).plan, 'premium');
+  await send(app, { ...refund(), livemode: true });
+  assert.equal((await status(app)).plan, 'free');
+  assert.ok(!stripe.calls.some(c => /cancel|refund|update/i.test(c[0])), 'access gating only: no cancel/refund calls');
+});
+
+test('refund and dispute handlers do not touch another user: only the owner of the charge loses access', async () => {
+  const { app, store } = await paid();
+  await store.putEntitlement({ tokenHash: 'stripe_sub:sub_2', userId: 'u2', productId: 'price_month', platform: 'stripe', state: 'SUBSCRIPTION_STATE_ACTIVE', expiresAt: new Date(Date.now() + 86400e3).toISOString() });
+  await store.putStripeCustomer('u2', 'cus_2');
+  await send(app, refund());
+  assert.equal((await status(app, 'u1')).plan, 'free');
+  assert.equal((await status(app, 'u2')).plan, 'premium');
+});
+
+test('Stripe API failure in a refund handler returns 500 and is retried (event not marked)', async () => {
+  const { app, store, stripe } = await paid();
+  stripe.invoices.retrieve = async () => { throw new Error('stripe down'); };
+  const ev = refund();
+  assert.equal((await send(app, ev)).status, 500);
+  assert.equal(await store.hasStripeEvent(ev.id), false);
+  assert.equal((await status(app)).plan, 'premium');
 });

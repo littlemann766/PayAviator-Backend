@@ -243,3 +243,37 @@ test('PgStore: FCM tokens (upsert, cap, reassign, delete) and push dedupe', { sk
   assert.equal((await raw.query(`SELECT count(*)::int n FROM push_dedupe WHERE item_id='pi'`)).rows[0].n, 0);
   await store.close(); await raw.end();
 });
+
+test('PgStore: stripe refund / dispute states persist and gate access via handleStripeEvent', { skip: !url && 'TEST_DATABASE_URL not set' }, async () => {
+  const { handleStripeEvent, DISPUTED_STATE } = await import('../src/stripeBilling.js');
+  const { VOIDED_STATE } = await import('../src/rtdn.js');
+  const { isEntitlementActive } = await import('../src/billing.js');
+  const raw = new pg.Pool({ connectionString: url });
+  await raw.query('DROP TABLE IF EXISTS stripe_customers, stripe_events');
+  const store = new PgStore({ url, ssl: false }, crypto.randomBytes(32));
+  await store.init();
+  const periodEnd = Math.floor(Date.now() / 1000) + 30 * 86400;
+  const sub = { id: 'sub_pg', customer: 'cus_pg', status: 'active', cancel_at_period_end: false, metadata: { uid: 'upg' }, latest_invoice: 'in_pg', items: { data: [{ price: { id: 'price_m' }, current_period_end: periodEnd }] } };
+  const stripe = {
+    subscriptions: { retrieve: async () => sub },
+    invoices: { retrieve: async id => ({ id, parent: { subscription_details: { subscription: 'sub_pg' } } }) },
+    invoicePayments: { list: async () => ({ data: [{ invoice: 'in_pg' }] }) },
+  };
+  const log = { info() {}, warn() {}, error() {} };
+  const deps = { store, stripe, log };
+  const ev = (type, object) => ({ id: `evt_${type}_${Math.random()}`, type, data: { object } });
+  const active = async () => isEntitlementActive(await store.getEntitlementByTokenHash('stripe_sub:sub_pg'));
+  await handleStripeEvent(ev('customer.subscription.created', sub), deps);
+  assert.equal(await active(), true);
+  await handleStripeEvent(ev('charge.dispute.created', { id: 'dp', charge: 'ch', payment_intent: 'pi', status: 'needs_response' }), deps);
+  assert.equal((await store.getEntitlementByTokenHash('stripe_sub:sub_pg')).state, DISPUTED_STATE);
+  assert.equal(await active(), false);
+  await handleStripeEvent(ev('customer.subscription.updated', sub), deps);
+  assert.equal(await active(), false);
+  await handleStripeEvent(ev('charge.dispute.closed', { id: 'dp', charge: 'ch', payment_intent: 'pi', status: 'won' }), deps);
+  assert.equal(await active(), true);
+  await handleStripeEvent(ev('charge.refunded', { id: 'ch', amount: 399, amount_refunded: 399, refunded: true, payment_intent: 'pi' }), deps);
+  assert.equal((await store.getEntitlementByTokenHash('stripe_sub:sub_pg')).state, VOIDED_STATE);
+  assert.equal(await active(), false);
+  await store.close(); await raw.end();
+});

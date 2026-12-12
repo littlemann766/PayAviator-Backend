@@ -1,5 +1,6 @@
 import express from 'express';
 import Stripe from 'stripe';
+import { VOIDED_STATE } from './rtdn.js';
 
 /** Web subscriptions (Stripe Checkout). Entitlements reuse billing_entitlements with platform 'stripe'. */
 export const SITE_URL = 'https://payaviator.app';
@@ -48,7 +49,14 @@ export const STRIPE_HANDLED_EVENTS = Object.freeze([
   'customer.subscription.deleted',
   'invoice.paid',
   'invoice.payment_failed',
+  // Refunds and chargebacks (access gating only; we never refund or cancel anything ourselves).
+  'charge.refunded',
+  'charge.dispute.created',
+  'charge.dispute.closed',
 ]);
+
+/** Stored state while a card dispute is open. Not entitled. Only charge.dispute.closed can lift it. */
+export const DISPUTED_STATE = 'SUBSCRIPTION_STATE_DISPUTED';
 const HANDLED = new Set(STRIPE_HANDLED_EVENTS);
 
 /** Signature timestamp tolerance (seconds). Stripe's default; pinned so a library change cannot widen the replay window. */
@@ -126,6 +134,24 @@ async function resolveUid(sub, uidHint, { store }) {
   return { uid: uidHint || sub.metadata?.uid || null, customer };
 }
 
+/**
+ * A revoked entitlement must not be silently restored by the next ordinary subscription event.
+ * - DISPUTED stays disputed until charge.dispute.closed says otherwise.
+ * - VOIDED (full refund / lost dispute) stays voided until Stripe reports a LATER paid period: a newer period end
+ *   AND subscription status active/trialing (a renewal that is only past_due/unpaid does not count). Same rule as Play.
+ */
+function applyRevocation(ent, prev, sub) {
+  if (!prev || prev.userId !== ent.userId) return ent;
+  if (prev.state === DISPUTED_STATE) return { ...ent, state: DISPUTED_STATE, expiresAt: prev.expiresAt || ent.expiresAt };
+  if (prev.state === VOIDED_STATE) {
+    const voidedUntil = prev.expiresAt ? new Date(prev.expiresAt).getTime() : 0;
+    const newExpiry = ent.expiresAt ? new Date(ent.expiresAt).getTime() : 0;
+    const paid = sub?.status === 'active' || sub?.status === 'trialing';
+    if (!(paid && newExpiry > voidedUntil + 60e3)) return { ...ent, state: VOIDED_STATE, expiresAt: prev.expiresAt || ent.expiresAt };
+  }
+  return ent;
+}
+
 async function upsertFromSubscription(subId, uidHint, deps) {
   const { store, stripe, log } = deps;
   if (!subId) return;
@@ -133,7 +159,8 @@ async function upsertFromSubscription(subId, uidHint, deps) {
   const sub = await stripe.subscriptions.retrieve(subId);
   const { uid, customer } = await resolveUid(sub, uidHint, deps);
   if (!uid) { log.warn('stripe subscription with unknown uid', { subscription: sub.id }); return; }
-  const ent = entitlementFromStripe(sub, uid);
+  const prev = await store.getEntitlementByTokenHash(stripeEntitlementKey(sub.id));
+  const ent = applyRevocation(entitlementFromStripe(sub, uid), prev, sub);
   await store.putEntitlement(ent);
   // Link the customer for the billing portal only if the entitlement really belongs to this uid (putEntitlement
   // refuses to move an entitlement to a different user).
@@ -147,6 +174,123 @@ async function upsertFromSubscription(subId, uidHint, deps) {
     }
   }
   log.info('stripe entitlement updated', { state: ent.state });
+}
+
+// ---------- Refunds and chargebacks ----------
+
+const isPermissionError = e => e?.type === 'StripePermissionError' || e?.statusCode === 403;
+const isFullRefund = c => c?.refunded === true || (Number(c?.amount) > 0 && Number(c?.amount_refunded) >= Number(c?.amount));
+
+/**
+ * Find the PayAviator Stripe entitlement a charge belongs to, the same way the subscription handlers do
+ * (invoice -> subscription -> stored entitlement owner; customer link as the fallback).
+ * Returns { ent, subId, invoiceId } or null. Never throws for "not ours"; real API errors propagate so Stripe retries.
+ */
+async function findEntitlementForCharge({ invoiceId, paymentIntent, chargeId, customer }, { store, stripe, log }) {
+  let inv = invoiceId || null;
+  if (!inv && paymentIntent && stripe.invoicePayments?.list) {
+    try {
+      const r = await stripe.invoicePayments.list({ payment: { type: 'payment_intent', payment_intent: paymentIntent }, limit: 1 });
+      inv = idOf(r?.data?.[0]?.invoice);
+    } catch (e) { if (!isPermissionError(e)) throw e; log.warn('stripe key cannot read invoice payments; falling back to customer link'); }
+  }
+  if (inv) {
+    let invoice = null;
+    try { invoice = await stripe.invoices.retrieve(inv); }
+    catch (e) { if (!isPermissionError(e)) throw e; log.warn('stripe key cannot read invoices; falling back to customer link'); }
+    const subId = idOf(invoice?.subscription) || idOf(invoice?.parent?.subscription_details?.subscription);
+    if (subId) {
+      const ent = await store.getEntitlementByTokenHash(stripeEntitlementKey(subId));
+      if (ent) return { ent, subId, invoiceId: inv };
+    }
+  }
+  let cust = customer || null;
+  if (!cust && chargeId) {
+    try { cust = idOf((await stripe.charges.retrieve(chargeId))?.customer); }
+    catch (e) { if (!isPermissionError(e)) throw e; log.warn('stripe key cannot read charges'); }
+  }
+  const uid = cust ? await store.getUserByStripeCustomer(cust) : null;
+  if (uid) {
+    const mine = (await store.getEntitlements(uid)).filter(e => e.platform === STRIPE_PLATFORM);
+    if (mine.length === 1) return { ent: mine[0], subId: mine[0].tokenHash.replace(/^stripe_sub:/, ''), invoiceId: inv };
+    if (mine.length > 1) log.warn('stripe charge maps to several subscriptions; no access change', { count: mine.length });
+  }
+  return null;
+}
+
+/** Write a revocation state, keeping the paid-through date (or now if unknown). */
+async function setRevoked(ent, state, { store }) {
+  await store.putEntitlement({ ...ent, platform: STRIPE_PLATFORM, state, expiresAt: ent.expiresAt || new Date().toISOString() });
+}
+
+/** Full refund: revoke now. Partial refund: log only. Refund of an older (not the latest) invoice: log only. */
+async function onChargeRefunded(charge, deps) {
+  const { store, stripe, log } = deps;
+  if (!isFullRefund(charge)) {
+    log.info('stripe partial refund logged; no access change', { amount: charge.amount, amount_refunded: charge.amount_refunded, currency: charge.currency });
+    return 'partial_refund_logged';
+  }
+  const hit = await findEntitlementForCharge({ invoiceId: idOf(charge.invoice), paymentIntent: idOf(charge.payment_intent), chargeId: charge.id, customer: idOf(charge.customer) }, deps);
+  if (!hit) { log.info('stripe refund not linked to a PayAviator subscription; ignored'); return 'unknown_charge'; }
+  if (hit.invoiceId) {
+    const sub = await stripe.subscriptions.retrieve(hit.subId);
+    const latest = idOf(sub.latest_invoice);
+    if (latest && latest !== hit.invoiceId) {
+      log.info('stripe refund is for an older invoice; no access change', { subscription: hit.subId });
+      return 'older_invoice_refunded';
+    }
+  }
+  if (hit.ent.state === VOIDED_STATE) return 'already_revoked';
+  await setRevoked(hit.ent, VOIDED_STATE, deps);
+  log.info('stripe full refund: access revoked', { subscription: hit.subId, user_id: hit.ent.userId });
+  return 'revoked_refund';
+}
+
+/** Dispute opened (a real chargeback, not a bank inquiry): revoke now, remember it is disputed. */
+async function onDisputeCreated(d, deps) {
+  const { log } = deps;
+  if (String(d.status || '').startsWith('warning_')) {
+    log.info('stripe dispute inquiry (warning) logged; no access change', { status: d.status });
+    return 'inquiry_logged';
+  }
+  const hit = await findEntitlementForCharge({ paymentIntent: idOf(d.payment_intent), chargeId: idOf(d.charge) }, deps);
+  if (!hit) { log.info('stripe dispute not linked to a PayAviator subscription; ignored'); return 'unknown_charge'; }
+  if (hit.ent.state === VOIDED_STATE || hit.ent.state === DISPUTED_STATE) return 'already_revoked';
+  await setRevoked(hit.ent, DISPUTED_STATE, deps);
+  log.info('stripe dispute opened: access revoked', { subscription: hit.subId, user_id: hit.ent.userId });
+  return 'revoked_dispute';
+}
+
+/**
+ * Dispute closed. lost -> stays revoked (VOIDED, until a later paid period). won / inquiry closed -> restore only if the
+ * subscription is otherwise still active and paid; if not, stay revoked until a later paid period.
+ */
+async function onDisputeClosed(d, deps) {
+  const { store, stripe, log } = deps;
+  const hit = await findEntitlementForCharge({ paymentIntent: idOf(d.payment_intent), chargeId: idOf(d.charge) }, deps);
+  if (!hit) { log.info('stripe dispute not linked to a PayAviator subscription; ignored'); return 'unknown_charge'; }
+  const status = String(d.status || '');
+  if (status === 'lost') {
+    if (hit.ent.state === VOIDED_STATE) return 'already_revoked';
+    await setRevoked(hit.ent, VOIDED_STATE, deps);
+    log.info('stripe dispute lost: access stays revoked', { subscription: hit.subId, user_id: hit.ent.userId });
+    return 'lost_revoked';
+  }
+  if (status !== 'won' && status !== 'warning_closed' && status !== 'prevented') {
+    log.warn('stripe dispute closed with unexpected status; no access change', { status });
+    return 'unexpected_status';
+  }
+  if (hit.ent.state !== DISPUTED_STATE) return 'not_disputed'; // nothing was revoked for a dispute (or it is already voided)
+  const sub = await stripe.subscriptions.retrieve(hit.subId);
+  const stillPaid = sub.status === 'active' || sub.status === 'trialing';
+  if (!stillPaid) {
+    await setRevoked(hit.ent, VOIDED_STATE, deps); // restores on the next paid period
+    log.info('stripe dispute won but subscription not active and paid; access stays revoked', { subscription: hit.subId, status: sub.status });
+    return 'won_not_paid';
+  }
+  await store.putEntitlement(entitlementFromStripe(sub, hit.ent.userId));
+  log.info('stripe dispute won: access restored', { subscription: hit.subId, user_id: hit.ent.userId });
+  return 'restored';
 }
 
 export async function handleStripeEvent(event, deps) {
@@ -164,6 +308,9 @@ export async function handleStripeEvent(event, deps) {
     case 'invoice.payment_failed':
     case 'invoice.paid':
       return upsertFromSubscription(idOf(o.subscription) || idOf(o.parent?.subscription_details?.subscription), o.parent?.subscription_details?.metadata?.uid, deps);
+    case 'charge.refunded': return onChargeRefunded(o, deps);
+    case 'charge.dispute.created': return onDisputeCreated(o, deps);
+    case 'charge.dispute.closed': return onDisputeClosed(o, deps);
     default: return; // acknowledged, ignored
   }
 }

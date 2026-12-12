@@ -93,3 +93,13 @@ https://<backend>/api/billing/stripe/webhook with the events above, enable the c
 - A redelivery that arrives while the same event id is still being processed gets 503 so Stripe retries later.
 - Owner resolution: the stored Stripe customer -> user link wins over subscription/invoice metadata, so metadata edited in the
   Stripe dashboard cannot move an existing entitlement to another user. A Stripe customer already linked to another user is not relinked.
+
+## Update 2026-12-11: Stripe refunds and chargebacks (access gating only)
+Extra webhook events (add them to the Stripe endpoint): `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`.
+- Full refund (charge.refunded with refunded=true or amount_refunded >= amount) of the subscription's LATEST invoice: entitlement -> `SUBSCRIPTION_STATE_VOIDED` (not entitled), same state Play voids use.
+  Partial refund: log only. Refund of an older invoice: log only.
+- charge.dispute.created (real dispute; `warning_*` inquiries are log-only): entitlement -> `SUBSCRIPTION_STATE_DISPUTED` (not entitled). Ordinary subscription events cannot lift it.
+- charge.dispute.closed: `lost` -> VOIDED. `won` / `warning_closed` / `prevented` -> restore from Stripe ONLY if the entitlement is DISPUTED and the subscription is status active|trialing; otherwise VOIDED.
+- VOIDED stays voided until Stripe reports a later paid period (newer period end AND status active|trialing).
+- Charge -> subscription: charge.invoice, else invoicePayments by payment_intent, then invoice.subscription / parent.subscription_details; fallback: customer -> user -> its single stripe entitlement.
+- Nothing is ever refunded, cancelled or modified in Stripe by these handlers.
